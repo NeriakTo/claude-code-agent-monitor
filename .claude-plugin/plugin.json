@@ -63,6 +63,12 @@
       "description": "只允許指定 tmux 工作階段內的對話寫入或移除快照。留空時不檢查。",
       "default": ""
     },
+    "controllerSnapshotPath": {
+      "type": "string",
+      "title": "主控對話快照路徑",
+      "description": "將主控對話狀態寫入本機 JSON，側邊窗格關閉時仍更新。只接受絕對路徑或以 ~/ 開頭的路徑，沿用快照限定的 tmux 工作階段。留空時不寫檔。",
+      "default": ""
+    },
     "dispatchCommand": {
       "type": "string",
       "title": "Dispatch event command",

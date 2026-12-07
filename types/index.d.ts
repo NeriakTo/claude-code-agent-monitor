@@ -65,6 +65,10 @@ export type CustomView = {
 /** One rate-limit window: Claude's own, or a row of the quotaCommand's JSON. */
 export type QuotaRow = {
   name: string
+  /** Original engine window kind, retained for the controller snapshot. */
+  kind?: string
+  /** Original reset timestamp, kept for timezone-independent snapshot conversion. */
+  resetTime?: string
   /** 0 to 100 (more past an exceeded limit); null when the source has no reading. */
   usedPercent: number | null
   resetsAt: number | null
@@ -107,6 +111,8 @@ export type SessionInfo = {
   compactAt: number | null
 }
 
+export type MonitorSessionInfo = SessionInfo
+
 declare module 'claude-code' {
   interface PluginState {
     'agent-monitor': {
@@ -119,7 +125,7 @@ declare module 'claude-code' {
       dispatch: DispatchView
       agents: AgentRun[]
       custom: CustomView[]
-      session: SessionInfo
+      session: MonitorSessionInfo
       /** Card id -> expanded; mirrored to $.store so it survives sessions. */
       expanded: Record<string, boolean>
       /** Card ids hidden with /monitor hide; mirrored to $.store. */

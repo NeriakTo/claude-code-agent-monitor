@@ -8,6 +8,8 @@ import type { Action, AgentRun, ContextMark, CustomView, DispatchView, Pending, 
 import { parseConfig, resolveCards } from './config'
 import type { Config } from './config'
 import { SNAPSHOT_SCRIPT } from './context-snapshot'
+import { buildControllerSnapshot, CONTROLLER_SNAPSHOT_MAX_BYTES, controllerSnapshotBytes } from './controller-snapshot'
+import type { ControllerState } from './controller-snapshot'
 import { dispatchArgv, dispatchFromRun, oneLine } from './dispatch'
 import {
   addPending,
@@ -37,6 +39,7 @@ import type { Line } from './view'
 
 const PANE = 'agent-monitor'
 const TICK_MS = 30_000
+const CONTROLLER_WRITE_INTERVAL_MS = 2_000
 const PANE_REFRESH_MS = 60_000
 const QUOTA_REFRESH_MS = 60_000
 const COMMAND_TIMEOUT_MS = 20_000
@@ -149,8 +152,8 @@ const saveContextSnapshot = async (
 
 // ---------- the inbox ----------
 
-const recordMessages = async ($: $, messages: readonly ChannelMessage[]): Promise<void> => {
-  if (messages.length === 0) return
+const recordMessages = async ($: $, messages: readonly ChannelMessage[]): Promise<boolean> => {
+  if (messages.length === 0) return false
   const now = await $.clock.now()
   let added: Pending[] = []
   await update($, seenA, seen => {
@@ -159,6 +162,7 @@ const recordMessages = async ($: $, messages: readonly ChannelMessage[]): Promis
     return ledger.seen
   })
   if (added.length > 0) await update($, pendingA, list => [...list, ...added])
+  return added.length > 0
 }
 
 const onTick = async ($: $, cfg: Config): Promise<void> => {
@@ -284,21 +288,32 @@ const readQuota = async ($: $, cfg: Config): Promise<Pick<QuotaView, 'external' 
  * Claude's windows from $.session.usage(), then the quotaCommand when one is set. A failing command
  * keeps its last rows (they turn stale on their own) and only the QUOTA card shows why.
  */
-const readClaudeQuota = async ($: $): Promise<ContextUsage | undefined> => {
+type SnapshotChange = () => void
+
+const readClaudeQuota = async ($: $, changed?: SnapshotChange): Promise<ContextUsage | undefined> => {
   try {
     const now = await $.clock.now()
     const usage = await $.session.usage()
-    const rows = claudeRows(usage.rateLimits ?? [], now)
-    await update($, quotaA, q => ({ ...q, claude: rows }))
+    const fetchedAt = changed === undefined ? now : await $.clock.now()
+    const rows = claudeRows(usage.rateLimits ?? [], fetchedAt, changed !== undefined)
+    let moved = false
+    await update($, quotaA, q => {
+      if (changed !== undefined) moved = rows.length !== q.claude.length || rows.some((r, i) => {
+        const before = q.claude[i]
+        return r.kind !== before?.kind || r.usedPercent !== before?.usedPercent || r.resetTime !== before?.resetTime
+      })
+      return { ...q, claude: rows }
+    })
+    if (moved) changed?.()
     return usage.context
   } catch (err) {
     logError($, 'session.usage', err)
   }
 }
 
-const refreshQuota = async ($: $, cfg: Config): Promise<void> => {
+const refreshQuota = async ($: $, cfg: Config, changed?: SnapshotChange): Promise<void> => {
   try {
-    await readClaudeQuota($)
+    await readClaudeQuota($, changed)
     const now = await $.clock.now()
     if (cfg.quotaArgv.length > 0 && (quotaSince === null || now - quotaSince >= REFRESH_STALE_MS)) {
       quotaSince = now
@@ -341,11 +356,12 @@ const pushStatus = async ($: $, cfg: Config): Promise<void> => {
 }
 
 /** The permission mode a classic hook event carries (main conversation only); unknown until one does. */
-const notePermissionMode = async ($: $, cfg: Config, e: { agent_id?: string; permission_mode?: string }): Promise<void> => {
+const notePermissionMode = async ($: $, cfg: Config, e: { agent_id?: string; permission_mode?: string }, changed?: SnapshotChange): Promise<void> => {
   const mode = e.permission_mode
   if (e.agent_id !== undefined || typeof mode !== 'string' || (await read($, statusA)).permissionMode === mode) return
   await update($, statusA, s => ({ ...s, permissionMode: mode }))
-  await pushStatus($, cfg)
+  changed?.()
+  if (cfg.statusLine) await pushStatus($, cfg)
 }
 
 // ---------- recently ended runs ----------
@@ -371,7 +387,7 @@ const recordEndedAgents = async ($: $, cfg: Config, now: number): Promise<void> 
 }
 
 /** Reads what the pane shows; `isOpening` also runs the quotaCommand, which otherwise keeps its own 60 s timer. */
-const refreshPane = async ($: $, cfg: Config, isOpening = false): Promise<void> => {
+const refreshPane = async ($: $, cfg: Config, isOpening = false, changed?: SnapshotChange): Promise<void> => {
   const now = await $.clock.now()
   if (refreshingSince !== null && now - refreshingSince < REFRESH_STALE_MS) return
   refreshingSince = now
@@ -384,15 +400,9 @@ const refreshPane = async ($: $, cfg: Config, isOpening = false): Promise<void> 
     for (const card of cfg.customCards) {
       if (isOpening || !cfg.customCardRefresh.has(card.id)) await refreshCustom($, cfg, card)
     }
-    await (isOpening ? refreshQuota($, cfg) : readClaudeQuota($))
+    await (isOpening ? refreshQuota($, cfg, changed) : readClaudeQuota($, changed))
     if (cfg.statusLine && !isOpening) await pushStatus($, cfg) // the cards it read may feed the Subinfo
-    try {
-      const infos = await $.agent.list()
-      await update($, agentsA, runs => mergeAgentStatus(runs, infos))
-      await recordEndedAgents($, cfg, now)
-    } catch (err) {
-      logError($, 'agent.list', err)
-    }
+    await reconcileAgents($, cfg, now, changed)
   } catch (err) {
     logError($, 'refresh', err)
   } finally {
@@ -400,11 +410,27 @@ const refreshPane = async ($: $, cfg: Config, isOpening = false): Promise<void> 
   }
 }
 
+const reconcileAgents = async ($: $, cfg: Config, now: number, changed?: SnapshotChange): Promise<void> => {
+  try {
+    const infos = await $.agent.list()
+    let moved = false
+    await update($, agentsA, runs => {
+      const merged = mergeAgentStatus(runs, infos)
+      if (changed !== undefined) moved = merged.some((agent, i) => agent.status !== runs[i]?.status)
+      return merged
+    })
+    await recordEndedAgents($, cfg, now)
+    if (moved) changed?.()
+  } catch (err) {
+    logError($, 'agent.list', err)
+  }
+}
+
 const isPaneOpen = async ($: $): Promise<boolean> => (await $.ui.panes()).some(pane => pane.id === PANE)
 
-const onPaneTimer = async ($: $, cfg: Config): Promise<void> => {
+const onPaneTimer = async ($: $, cfg: Config, changed?: SnapshotChange): Promise<void> => {
   try {
-    if (await isPaneOpen($)) await refreshPane($, cfg)
+    if (await isPaneOpen($)) await refreshPane($, cfg, false, changed)
   } catch (err) {
     logError($, 'pane timer', err)
   }
@@ -567,10 +593,11 @@ const endCall = async ($: $, tracked: Tracked, hasFailed: boolean, result: unkno
 
 const noteReply = async ($: $, cfg: Config, tool: string, input: Record<string, unknown>, startedAt: number) => {
   const target = replyTarget(cfg, tool, input)
-  if (target === null) return
+  if (target === null) return false
   await update($, pendingA, list => clearByReply(list, target, startedAt))
   const now = await $.clock.now()
   await update($, lastReplyA, () => now)
+  return true
 }
 
 const readModel = async ($: $, cfg: Config) => {
@@ -591,6 +618,84 @@ const readModel = async ($: $, cfg: Config) => {
   return buildModel(input, now, cfg)
 }
 
+type ControllerWriter = {
+  cfg: Config
+  state: ControllerState | null
+  model: string | null
+  ready: boolean
+  pending: boolean
+  running: boolean
+  lastWrite: number
+}
+
+const writeController = async ($: $, controller: ControllerWriter): Promise<void> => {
+  try {
+    try {
+      controller.model = await $.session.model()
+    } catch (err) {
+      logError($, 'session.model', err)
+    }
+    const status = await read($, statusA)
+    const payload = JSON.stringify(buildControllerSnapshot({
+      id: await $.session.id(), now: await $.clock.now(), state: controller.state,
+      pending: await read($, pendingA), lastReplyAt: await read($, lastReplyA), actions: await read($, actionsA),
+      agents: await read($, agentsA), recent: await read($, recentA), session: await read($, sessionA),
+      status: { ...status, model: controller.model ?? status.model }, quotas: (await read($, quotaA)).claude,
+    }, controller.cfg))
+    if (controllerSnapshotBytes(payload) > CONTROLLER_SNAPSHOT_MAX_BYTES) throw new Error('主控快照超過 65,536 位元組')
+    controller.lastWrite = await $.clock.now()
+    const { controllerSnapshotPath, contextSnapshotTmuxSession } = controller.cfg
+    const result = await $.process.run(
+      ['/bin/sh', '-c', SNAPSHOT_SCRIPT, 'agent-monitor', controllerSnapshotPath, payload, contextSnapshotTmuxSession],
+      { timeoutMs: 5_000 },
+    )
+    if (result.exitCode !== 0) throw new Error(result.stderr || `結束代碼 ${result.exitCode}`)
+  } catch (err) {
+    logError($, '警告：主控快照寫入失敗', err)
+  }
+}
+
+const flushController = async ($: $, controller: ControllerWriter): Promise<void> => {
+  let deferred = false
+  try {
+    while (controller.pending) {
+      const wait = controller.lastWrite + CONTROLLER_WRITE_INTERVAL_MS - await $.clock.now()
+      if (wait > 0) {
+        $.clock.after(wait, () => void flushController($, controller))
+        deferred = true
+        return
+      }
+      controller.pending = false
+      await writeController($, controller)
+    }
+  } catch (err) {
+    logError($, '警告：主控快照排程失敗', err)
+  } finally {
+    if (!deferred) controller.running = false
+  }
+}
+
+const requestController = ($: $, controller: ControllerWriter | undefined): void => {
+  if (controller?.ready !== true) return
+  controller.pending = true
+  if (controller.running) return
+  controller.running = true
+  void flushController($, controller)
+}
+
+const controllerChange = ($: $, controller: ControllerWriter | undefined): SnapshotChange | undefined =>
+  controller === undefined ? undefined : () => requestController($, controller)
+
+const tickController = async ($: $, cfg: Config, controller: ControllerWriter): Promise<void> => {
+  await onTick($, cfg)
+  try {
+    if (!(await isPaneOpen($))) await reconcileAgents($, cfg, await $.clock.now())
+  } catch (err) {
+    logError($, 'controller tick', err)
+  }
+  requestController($, controller)
+}
+
 // ---------- hooks ----------
 
 export const register: Register = (on, options) => {
@@ -600,8 +705,19 @@ export const register: Register = (on, options) => {
   const contextSnapshotPath = warnSnapshotPath ? '' : cfg.contextSnapshotPath
   const { contextSnapshotTmuxSession } = cfg
   const snapshotQueue: SnapshotQueue = { running: false }
+  const path = cfg.controllerSnapshotPath
+  let warnControllerPath = path !== '' && !path.startsWith('/') && !path.startsWith('~/')
+  const controllerEnabled = path !== '' && !warnControllerPath
+  const controller: ControllerWriter | undefined = controllerEnabled
+    ? { cfg, state: null, model: null, ready: false, pending: false, running: false, lastWrite: -Infinity }
+    : undefined
 
   on('session.start', async ($, e, next) => {
+    if (warnControllerPath) {
+      warnControllerPath = false
+      logError($, '警告：忽略 controllerSnapshotPath', '快照路徑必須是絕對路徑或以 ~/ 開頭')
+    }
+    if (controller !== undefined) controller.state = { status: 'idle', sinceAt: null, waitingFor: null }
     if (warnSnapshotPath) {
       warnSnapshotPath = false
       logError($, '警告：忽略 contextSnapshotPath', '快照路徑必須是絕對路徑或以 ~/ 開頭')
@@ -638,33 +754,35 @@ export const register: Register = (on, options) => {
       logError($, 'command.register', err)
     }
     try {
-      $.clock.every(TICK_MS, () => void onTick($, cfg))
-      $.clock.every(PANE_REFRESH_MS, () => void onPaneTimer($, cfg))
+      $.clock.every(TICK_MS, () => controller === undefined ? void onTick($, cfg) : void tickController($, cfg, controller))
+      $.clock.every(PANE_REFRESH_MS, () => void onPaneTimer($, cfg, controllerChange($, controller)))
       // The quota feeds the band too, so it is read whether the pane is open or not.
-      $.clock.every(QUOTA_REFRESH_MS, () => void refreshQuota($, cfg))
+      $.clock.every(QUOTA_REFRESH_MS, () => void refreshQuota($, cfg, controllerChange($, controller)))
       for (const card of cfg.customCards) {
         const seconds = cfg.customCardRefresh.get(card.id)
         if (seconds !== undefined) $.clock.every(seconds * 1000, () => void onCustomTimer($, cfg, card))
       }
       // Claude's own windows are read before the first draw; the command runs in the background.
-      const context = await readClaudeQuota($)
+      const context = await readClaudeQuota($, controllerChange($, controller))
       void saveContextSnapshot($, contextSnapshotPath, contextSnapshotTmuxSession, snapshotQueue, context)
       if (cfg.statusLine) await readStatusSources($, cfg)
       await pushStatus($, cfg) // off: clears a line a previous load may have left
-      void refreshQuota($, cfg)
+      void refreshQuota($, cfg, controllerChange($, controller))
       if (cfg.openOnStart && !(await isPaneOpen($))) {
         await $.ui.open({ id: PANE, title: 'Agent monitor' })
-        void refreshPane($, cfg, true)
+        void refreshPane($, cfg, true, controllerChange($, controller))
       }
     } catch (err) {
       logError($, 'timers', err)
     }
+    if (controller !== undefined) controller.ready = true
+    requestController($, controller)
     return next(e)
   })
 
   on('prompt.submit', async ($, e, next) => {
     try {
-      if (e.origin.kind === 'channel') await recordMessages($, parseChannelMessages(e.text, e.origin.server))
+      if (e.origin.kind === 'channel' && await recordMessages($, parseChannelMessages(e.text, e.origin.server))) requestController($, controller)
       const isWake = cfg.wakePattern !== null ? cfg.wakePattern.test(e.text) : e.origin.kind === 'scheduled-trigger'
       if (isWake) {
         const now = await $.clock.now()
@@ -681,7 +799,7 @@ export const register: Register = (on, options) => {
   on('session.append', async ($, e, next) => {
     try {
       const found = appendChannelText(e)
-      if (found !== null) await recordMessages($, parseChannelMessages(found.text, found.server))
+      if (found !== null && await recordMessages($, parseChannelMessages(found.text, found.server))) requestController($, controller)
     } catch (err) {
       logError($, 'session.append', err)
     }
@@ -694,7 +812,8 @@ export const register: Register = (on, options) => {
     let tracked: Tracked = { action: null, agentRun: null, startedAt: 0 }
     try {
       tracked = await beginCall($, cfg, tool, input, e.agentId, e.tool_use_id)
-      if (tracked.action?.label.startsWith('dispatch')) $.clock.after(DISPATCH_SETTLE_MS, () => void onPaneTimer($, cfg))
+      if (tracked.action !== null || tracked.agentRun !== null) requestController($, controller)
+      if (tracked.action?.label.startsWith('dispatch')) $.clock.after(DISPATCH_SETTLE_MS, () => void onPaneTimer($, cfg, controllerChange($, controller)))
     } catch (err) {
       logError($, 'tool.call begin', err)
     }
@@ -709,24 +828,37 @@ export const register: Register = (on, options) => {
       } catch (err) {
         logError($, 'tool.call end', err)
       }
+      if (hasThrown && tracked.action !== null) requestController($, controller)
     }
+    let replied = false
     try {
-      if (tracked.action?.label.startsWith('dispatch') && (await isPaneOpen($))) void refreshPane($, cfg)
+      if (tracked.action?.label.startsWith('dispatch') && (await isPaneOpen($))) void refreshPane($, cfg, false, controllerChange($, controller))
       if (ran.deny === undefined && ran.isError !== true && tracked.startedAt > 0) {
-        await noteReply($, cfg, tool, input, tracked.startedAt)
+        replied = await noteReply($, cfg, tool, input, tracked.startedAt)
       }
     } catch (err) {
       logError($, 'tool.call reply', err)
     }
+    if (tracked.action !== null || tracked.agentRun !== null || replied) requestController($, controller)
     return ran
   })
 
   // The permission mode reaches mods only on classic hook events: kept from each prompt, tool call and stop.
-  if (cfg.statusLine) {
-    on('classic.UserPromptSubmit', async ($, e, next) => (await notePermissionMode($, cfg, e).catch(err => logError($, 'mode', err)), next(e)))
-    on('classic.PostToolUse', async ($, e, next) => (await notePermissionMode($, cfg, e).catch(err => logError($, 'mode', err)), next(e)))
-    on('classic.Stop', async ($, e, next) => (await notePermissionMode($, cfg, e).catch(err => logError($, 'mode', err)), next(e)))
+  if (cfg.statusLine || controllerEnabled) {
+    on('classic.UserPromptSubmit', async ($, e, next) => (await notePermissionMode($, cfg, e, controllerChange($, controller)).catch(err => logError($, 'mode', err)), next(e)))
+    on('classic.PostToolUse', async ($, e, next) => (await notePermissionMode($, cfg, e, controllerChange($, controller)).catch(err => logError($, 'mode', err)), next(e)))
+    on('classic.Stop', async ($, e, next) => (await notePermissionMode($, cfg, e, controllerChange($, controller)).catch(err => logError($, 'mode', err)), next(e)))
   }
+  if (controller !== undefined) on('session.state', async ($, e, next) => {
+    try {
+      const sinceAt = controller.state?.status === e.status ? controller.state.sinceAt : await $.clock.now()
+      controller.state = { status: e.status, sinceAt, waitingFor: e.status === 'waiting' ? e.waitingFor ?? null : null }
+      requestController($, controller)
+    } catch (err) {
+      logError($, 'session.state', err)
+    }
+    return next(e)
+  })
 
   on('session.compact', async ($, e, next) => {
     const result = await next(e)
@@ -734,6 +866,7 @@ export const register: Register = (on, options) => {
       if (e.agentId === undefined && e.trigger !== 'precompute' && result.skip === undefined) {
         const now = await $.clock.now()
         await saveSession($, info => ({ ...info, compactCount: info.compactCount + 1, compactAt: now }))
+        requestController($, controller)
         if (contextSnapshotPath !== '') {
           // 壓縮結果先於引擎的對話更新，使用壓縮後的 token 數。
           const usage = await $.session.usage().catch(() => undefined)
@@ -765,8 +898,9 @@ export const register: Register = (on, options) => {
       }
       if (e.changed.includes('rateLimits')) {
         const now = await $.clock.now()
-        const rows = claudeRows(e.rateLimits, now)
+        const rows = claudeRows(e.rateLimits, now, controllerEnabled)
         await update($, quotaA, q => ({ ...q, claude: rows }))
+        requestController($, controller)
       }
       if (cfg.statusLine) await pushStatus($, cfg)
     } catch (err) {
@@ -790,7 +924,7 @@ export const register: Register = (on, options) => {
         return { text: 'Agent monitor closed.' }
       }
       const opened = await $.ui.open({ id: PANE, title: 'Agent monitor' })
-      await refreshPane($, cfg, true)
+      await refreshPane($, cfg, true, controllerChange($, controller))
       return { text: opened.isPlaced ? 'Agent monitor opened.' : `Agent monitor opened, not shown yet: ${oneLine(opened.reason)}` }
     } catch (err) {
       logError($, 'monitor', err)
