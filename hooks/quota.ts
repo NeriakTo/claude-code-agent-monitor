@@ -13,12 +13,13 @@ const CLAUDE_NAMES: Readonly<Record<string, string>> = {
 export type RateLimitLike = { kind: string; percentUsed: number; resetsAt?: string }
 
 /** Claude's rows from `$.session.usage().rateLimits` (or a session.measure), read at `now`. */
-export const claudeRows = (limits: readonly RateLimitLike[], now: number): QuotaRow[] =>
+export const claudeRows = (limits: readonly RateLimitLike[], now: number, keepKind = false): QuotaRow[] =>
   limits
     .filter(l => typeof l.kind === 'string' && typeof l.percentUsed === 'number' && Number.isFinite(l.percentUsed))
     .map(l => {
       const reset = typeof l.resetsAt === 'string' ? Date.parse(l.resetsAt) : NaN
       return {
+        ...(keepKind ? { kind: l.kind, resetTime: l.resetsAt } : {}),
         name: CLAUDE_NAMES[l.kind] ?? cut(`Claude ${l.kind.replace(/_/g, ' ')}`, 20),
         usedPercent: l.percentUsed,
         resetsAt: Number.isNaN(reset) ? null : reset,

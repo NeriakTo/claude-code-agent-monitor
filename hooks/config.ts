@@ -10,6 +10,7 @@ export type Config = {
   contextCritical: number
   contextSnapshotPath: string
   contextSnapshotTmuxSession: string
+  controllerSnapshotPath: string
   /** The dispatch command split into argv, `{since24h}` still in place; empty when not set. */
   dispatchArgv: readonly string[]
   dispatchPattern: RegExp | null
@@ -155,6 +156,7 @@ export const parseConfig = (options: RawOptions | undefined): Config => {
     contextCritical: Math.max(warn, num(o['contextCriticalPercent'], 85, 1, 100)),
     contextSnapshotPath: str(o['contextSnapshotPath']),
     contextSnapshotTmuxSession: typeof snapshotTmuxSession === 'string' ? snapshotTmuxSession : '',
+    controllerSnapshotPath: str(o['controllerSnapshotPath']),
     dispatchArgv: splitArgv(str(o['dispatchCommand'])),
     dispatchPattern: toPattern(str(o['dispatchCommandPattern'])),
     runtimeNames: parsePairs(str(o['runtimeNames'])),
