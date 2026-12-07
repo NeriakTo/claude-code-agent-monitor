@@ -103,6 +103,7 @@ Type `/monitor` to open or close the pane. This sample is drawn by the test suit
 ## Requirements
 
 - Claude Code with function-hook plugins (mods). Tested with **Claude Code 2.1.292**; no older minimum version has been verified.
+- 主控對話快照需使用 `session.state`，已用 Claude Code **2.1.337** 的本機引擎型別核對（`.claude-plugin/types/claude-code/index.d.ts:6871-6888`、`.claude-plugin/types/claude-code/index.d.ts:18259-18286`）。
 - The function-hooks API is marked early access by Claude Code and may change between releases.
 - Nothing else. The mod has no dependencies and runs inside Claude Code's own hooks environment.
 
@@ -140,6 +141,7 @@ Options are the plugin's `userConfig` fields. Each one appears as a row in Claud
 | `contextCriticalPercent` | `85` | Context usage at or above this shows `restart now` in the error color. Never below `contextWarnPercent`. |
 | `contextSnapshotPath` | `""` | 選填的本機 JSON 快照路徑，只接受絕對路徑及以 `~/` 開頭的路徑。留空或格式無效時不執行快照指令，格式無效會在啟動時記一行除錯警告。啟用後透過 POSIX shell 在同目錄寫入暫存檔，再改名覆寫，必要時會建立目錄。快照含引擎的 `session_id`、已用百分比整數 `used_percent` 和 UTC 時間 `measured_at`。無有效讀值時移除舊快照。路徑由使用者設定，父目錄的符號連結會照常跟隨。目標檔本身若為符號連結，會拒絕寫入或移除。快照操作失敗時，除錯紀錄會留一行警告。 |
 | `contextSnapshotTmuxSession` | `""` | 選填的 tmux 工作階段名稱。只允許完整名稱相符的工作階段內的對話寫入或移除快照，例如 `agent-main`。留空時不呼叫 tmux，照常處理快照。 |
+| `controllerSnapshotPath` | `""` | 選填的主控對話 JSON 快照路徑，只接受絕對路徑及以 `~/` 開頭的路徑。留空時不寫檔，格式無效會在啟動時記一行除錯警告。沿用 `contextSnapshotTmuxSession` 限定寫入的工作階段。 |
 | `dispatchCommand` | `""` | A read-only command that prints dispatch events as JSONL (see [Dispatch JSONL contract](#dispatch-jsonl-contract)). `{since24h}` is replaced with an RFC 3339 time 24 hours ago. Empty hides the `DISPATCHES` card and runs nothing. |
 | `dispatchCommandPattern` | `""` | A regular expression; a Bash call whose command matches it is labelled `dispatch -> <runtime>` (runtime taken from `--runtime <x>`), and the dispatches are re-read 5 s after it starts. Empty recognises nothing. |
 | `runtimeNames` | `""` | Display names for runtime ids, as `id=name` pairs separated by commas (e.g. `codex-cli=Codex`). Empty shows the runtime id. |
@@ -179,6 +181,23 @@ Example `~/.claude/settings.json` fragment:
   }
 }
 ```
+
+### 主控對話快照
+
+在 Mac 主控對話上將 `controllerSnapshotPath` 設為 `~/.triclaw/state/herdr-app-monitor/input/controller-snapshot.json`，並以 `contextSnapshotTmuxSession` 指定主控的 tmux 工作階段。快照每 30 秒更新一次，窗格關閉時也會更新。事件有變化時會提前更新，兩次寫入至少相隔 2 秒，期間的事件合併到最新快照。
+
+檔案是單一 UTF-8 JSON 物件，最多 65,536 位元組。外掛在同目錄建立暫存檔後改名覆寫。對話結束時保留快照，由讀取端依 `snapshot_at` 判斷是否過期。時間一律為 UTC 且以 `Z` 結尾，`channel` 與 `label` 去除控制字元後最多 80 字。
+
+| 欄位 | 內容 |
+| --- | --- |
+| `snapshot_version`、`session_id`、`snapshot_at` | 固定版本 `1`、引擎對話識別、擷取時間。 |
+| `state` | `status` 為 `busy`、`waiting` 或 `idle`，另有 `since_at` 和 `waiting_for`。進入時間未知時為 `null`，等待原因只在 `waiting` 時有值。 |
+| `inbox`、`last_reply_at` | 最舊的 50 筆待回訊息，包含 `channel` 與 `received_at`。最後一次受追蹤回覆的時間可為 `null`。 |
+| `tools` | 最多 50 筆執行中的工具，最舊在前，含 `id`、`name`、`started_at`。 |
+| `subagents` | 最多 30 筆仍在執行的子代理，最舊在前，含 `id`、`label`、`started_at`、`background`、`state`。 |
+| `recent` | 最近結束的 10 筆工具或子代理，最新在前，含 `id`、`label`、`started_at`、`ended_at`，以及 `done`、`failed` 或 `cancelled` 的 `state`。 |
+| `session` | `started_at`、`last_compacted_at`、`model`、`permission_mode`、`compaction_count`。 |
+| `claude_quotas` | 引擎有回報的額度窗，含原始種類 `window`、`used_percent`、`resets_at`、`fetched_at`。 |
 
 ## The cards
 
