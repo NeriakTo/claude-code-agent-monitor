@@ -143,6 +143,19 @@ session_prefix_only() {
     FAKE_SESSION=agent-main-2 assert_snapshot_preserved '{"used_percent":26}'
 }
 
+session_lane_matches() {
+  fake_tmux &&
+    TMUX= TRICLAW_CONTROLLER_LANE=agent-main run_snapshot "$PWD/context.json" '{"used_percent":26}' agent-main &&
+    [ "$(cat context.json)" = '{"used_percent":26}' ] &&
+    [ ! -e tmux-called ]
+}
+
+session_lane_differs() {
+  fake_tmux &&
+    export TRICLAW_CONTROLLER_LANE=agent-main-2 &&
+    TMUX= assert_snapshot_preserved '{"used_percent":26}'
+}
+
 session_outside_tmux() {
   fake_tmux &&
     TMUX= assert_snapshot_preserved '{"used_percent":26}' &&
@@ -188,6 +201,8 @@ check session_unconfigured
 check session_matches
 check session_differs
 check session_prefix_only
+check session_lane_matches
+check session_lane_differs
 check session_outside_tmux
 check session_tmux_missing
 check session_lookup_fails
